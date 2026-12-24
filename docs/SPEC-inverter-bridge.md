@@ -43,45 +43,81 @@ Out of scope: busbars, charger control, inverter selection, changes to the pack 
 | Part | Quantity | Notes |
 |---|---|---|
 | Seeed XIAO ESP32-C6 | 1 | Wi-Fi built in, two classic-CAN (TWAI) controllers, two full UARTs, 11 edge pins, USB-C |
-| SN65HVD230 CAN transceiver board (AITRIP) | 2 | 3.3 V, not isolated. These boards normally carry a 120 Ω termination resistor [I]; see 3.3 |
-| RS485 converter board, hardware automatic flow control, 3.3 V or 5 V | 2 | not isolated. Direction switches itself, so no direction pin. Run at 3.3 V: the microcontroller's pins are not 5 V tolerant |
-| Buck converter, 12 V to 5 V | 1 | fed from the pack's switched 12 V output |
-| Maintenance switch, maintained | 1 | in series with the CAN2 transmit line (section 12). Fitted only if the owner decides pack configuration writes are wanted |
+| SN65HVD230 CAN transceiver board (AITRIP) | 2 | 3.3 V, not isolated. Pins: 3V3, GND, CTX (from the microcontroller's transmit pin), CRX (to its receive pin), CANH, CANL. The product photo shows R2 marked 121, a 120 Ω termination resistor fitted permanently, and R1 marked 103, 10 kΩ, read as the slope-control resistor on the chip's mode pin [I]; see 3.3 |
+| RS485 converter board, hardware automatic flow control, unbranded (8-pin transceiver, 14-pin logic chip, two resettable fuses, protection diodes, TXD and RXD lights) | 2 | not isolated [I]. Direction switches itself, so no direction pin. Header: VCC, TXD, RXD, GND. Bus pads: A+, B-, and a third marked 接大地 ("connect to earth"), which stays empty (3.3). Runs at 3.3 V: the owner has used these boards on a Raspberry Pi Pico, a 3.3 V microcontroller, and they work well. Power it from 3.3 V so its output matches the microcontroller, whose pins are not 5 V tolerant. Measured by the owner: 26 kΩ from A to B, so no termination resistor is fitted; the earth pad is not connected to header GND. The labels name the board's own pins: RXD is the board's input and goes to the microcontroller's transmit pin, TXD goes to its receive pin (owner, from the vendor's wiring note; confirm at first power-up, where the board's output idles high) |
+| Step-down converter, input up to 40 V, output 5 V at 3 A (owned) | 1 | four terminals: IN+, IN-, OUT+, OUT-. Fed from the pack's switched 12 V output. Feeds the XIAO's 5V pin through a series Schottky diode, which Seeed requires for an external supply on that pin. All four transceiver boards run from the XIAO's 3V3 pin (700 mA available). [I] IN- and OUT- are common; confirm with a meter |
+| Inline fuse, 1 A | 1 | recommended, in the 12 V feed at the pack connector |
+| Maintenance switch, maintained, simple on-off (owned) | 1 | in series with the CAN2 transmit line (section 12), with a 10 kΩ pull-up on the transceiver side |
 | Push button, momentary | 1 | proves a person is standing at this pack (section 11) |
 
 Every module is the same hardware and runs the same firmware. Its role comes from stored configuration (section 4). Firmware is C on ESP-IDF; pin the ESP-IDF version in the firmware README.
 
 ### 3.2 Pin allocation
 
-Both CAN controllers and both UARTs route to any pin. The proposal below uses the edge pins only. Check it against Seeed's pinout before building, and record the final map in the firmware README. [I]
+Both CAN controllers and both UARTs route to any pin. The proposal below uses the edge pins only. GPIO numbers are from Seeed's wiki pin map (https://wiki.seeedstudio.com/xiao_esp32c6_getting_started/). Record the final map in the firmware README. On the board itself GPIO15 is the user LED, GPIO9 the boot button, and GPIO3 and GPIO14 the antenna switch; GPIO3 must be driven low for the radio to work.
 
 | Function | Peripheral | XIAO pins |
 |---|---|---|
-| Pack CAN1 | CAN controller 0, transmit and receive | D8 TX, D9 RX |
-| Pack CAN2 | CAN controller 1, listen-only unless in maintenance mode | D10 TX, D3 RX |
-| Interpack RS485 | UART 1 | D4 TX, D5 RX |
-| Inverter RS485 | UART 0 | D6 TX, D7 RX |
-| Maintenance switch sense | input | D0 |
-| Presence button | input | D1 |
-| Spare | | D2 |
+| Pack CAN1 | CAN controller 0, transmit and receive | D8 (GPIO19) TX, D9 (GPIO20) RX |
+| Pack CAN2 | CAN controller 1, listen-only unless in maintenance mode | D10 (GPIO18) TX, D3 (GPIO21) RX |
+| Interpack RS485 | UART 1 | D4 (GPIO22) TX, D5 (GPIO23) RX |
+| Inverter RS485 | UART 0 | D6 (GPIO16) TX, D7 (GPIO17) RX |
+| Spare | | D0 (GPIO0) |
+| Presence button | input | D1 (GPIO1) |
+| Spare | | D2 (GPIO2) |
 
 The firmware console uses the USB port, which leaves both UARTs free.
+
+The maintenance switch needs no sense pin. Outside maintenance mode the firmware holds D10 as an input with its weak pull-down on. With the switch on, the 10 kΩ pull-up wins and D10 reads high; with it off, D10 reads low. The transceiver's input stays at its idle level in both cases, so the test never disturbs the bus. D10 is handed to the CAN controller only on entry to maintenance mode.
+
+Wiring, net by net. Every pin of every part appears once; pins not listed are named in the last row.
+
+| Net | From | To |
+|---|---|---|
+| Pack 12 V | pack pin 3 (12VOUT) | fuse, in |
+| Fused 12 V | fuse, out | converter IN+ |
+| Pack ground | pack pin 6 (GND) | converter IN- |
+| 5 V before diode | converter OUT+ | diode anode |
+| 5 V | diode cathode | XIAO 5V |
+| Module ground | converter OUT- | XIAO GND; CAN1 board GND; CAN2 board GND; interpack RS485 board GND; inverter RS485 board GND; presence button, second terminal |
+| 3.3 V | XIAO 3V3 | CAN1 board 3V3; CAN2 board 3V3; interpack RS485 board VCC; inverter RS485 board VCC; pull-up resistor, first lead |
+| CAN1 transmit | XIAO D8 | CAN1 board CTX |
+| CAN1 receive | CAN1 board CRX | XIAO D9 |
+| CAN1 high | CAN1 board CANH | pack pin 15 (CAN11H) |
+| CAN1 low | CAN1 board CANL | pack pin 16 (CAN11L) |
+| CAN2 transmit, microcontroller side | XIAO D10 | maintenance switch, first terminal |
+| CAN2 transmit, transceiver side | maintenance switch, second terminal | CAN2 board CTX; pull-up resistor, second lead |
+| CAN2 receive | CAN2 board CRX | XIAO D3 |
+| CAN2 high | CAN2 board CANH | pack pin 4 (CANH) |
+| CAN2 low | CAN2 board CANL | pack pin 5 (CANL) |
+| Interpack transmit | XIAO D4 | interpack RS485 board RXD (the board's input) |
+| Interpack receive | interpack RS485 board TXD | XIAO D5 |
+| Interpack A | interpack RS485 board A+ | A of the other modules; 120 Ω resistor, first lead |
+| Interpack B | interpack RS485 board B- | B of the other modules; 120 Ω resistor, second lead |
+| Inverter transmit | XIAO D6 | inverter RS485 board RXD (the board's input) |
+| Inverter receive | inverter RS485 board TXD | XIAO D7 |
+| Inverter A | inverter RS485 board A+ | inverter RS485-2/CAN socket (RJ45), pin 1 (RS485-A); 120 Ω resistor, first lead |
+| Inverter B | inverter RS485 board B- | inverter RS485-2/CAN socket (RJ45), pin 2 (RS485-B); 120 Ω resistor, second lead |
+| Presence button | XIAO D1 (internal pull-up on) | presence button, first terminal |
+| Left empty | | XIAO D0 and D2; both RS485 boards' earth pads; pack pin 14 (second GND) and every other pack pin except the enable input |
+
+On a follower, the inverter RS485 board's A+ and B- are left empty and its 120 Ω resistor is not fitted. The interpack 120 Ω resistor is fitted only on the two modules at the ends of the run. The enable input and its switch are missing from the table because the pin is not mapped (`CANbus-details.md` section 3). The inverter socket's pins are from the inverter manual (`drive/Anenji inverter/3-6kw-6-5kw-Uesr-Manual.pdf`, a supplemental file, not committed), sections 3.6 and 7.3. Its pins 4 and 5 (CAN), 7 (5 V) and 8 (GND) stay empty.
 
 ### 3.3 Wiring rules
 
 - Ground. The module's ground is its own pack's signal ground (pin 6 or 14). Both CAN transceivers sit on that one ground, so the CAN side needs no isolation. The cross-pack ground problem that v0.4 solved with isolated CAN transceivers no longer exists on CAN.
-- RS485 crosses between packs and to the inverter, and these transceivers are not isolated. Wire the interpack link as the A and B pair only, with no ground conductor between modules. The packs' negatives already join at the DC bus, and RS485 tolerates a ground difference of −7 V to +12 V, far more than the drop along a battery cable. A ground conductor between modules would give bus current a second path through signal wiring, and if a pack's signal ground sits on the cell side of its current shunt it would bypass the shunt [I].
+- RS485 crosses between packs and to the inverter, and these transceivers are not isolated. Wire the interpack link as the A and B pair only, with no ground conductor between modules; leave the RS485 boards' earth pads empty. The packs' negatives already join at the DC bus, and RS485 tolerates a ground difference of −7 V to +12 V, far more than the drop along a battery cable. A ground conductor between modules would give bus current a second path through signal wiring, and if a pack's signal ground sits on the cell side of its current shunt it would bypass the shunt [I].
 - Measure before trusting that rule: whether each pack's signal ground is continuous with its negative terminal, and on which side of the shunt. The contactors are in the positive lead (owner), so the negative side is never switched. If signal ground turns out to float from the negative terminal, the modules have no common reference and the link needs one; decide then between a ground conductor and isolated RS485 boards.
-- Inverter port: find out whether the inverter's RS485 port is isolated from its battery negative [?]. Same rule, same fallback.
+- Inverter port: the manual does not say whether the RS485-2/CAN socket is isolated from battery negative [?]. Its pin 8 is GND and pin 7 is 5 V; connect neither. Same rule as the interpack link, same fallback.
 - A grounded computer on a module's USB port ties that pack's signal ground to mains earth. With packs on an inverter, use a laptop on battery or a USB isolator.
-- CAN termination. Each bus is a short point-to-point run from pack to module. Measure CANH to CANL at the pack with everything off. If the pack already terminates [?], keep the transceiver board's resistor; if not, the board's resistor is the only termination and a second 120 Ω goes at the pack end.
-- RS485 termination. 120 Ω at the two ends of the interpack run and nowhere else. If the converter boards carry a termination resistor, remove it from any module in the middle of a run of three or more.
+- CAN termination. Each bus is a short point-to-point run from pack to module. Measure CANH to CANL at the pack with everything off. The transceiver board's 120 Ω is always present. If the pack already terminates [?], the bus is complete; if not, a second 120 Ω goes at the pack end.
+- RS485 termination. The converter boards carry none (26 kΩ measured from A to B), so fit a 120 Ω resistor across A and B at each of the two ends of the interpack run and nowhere else. On the inverter run, fit one at the module end; the manual does not say whether the inverter's port terminates its end [?]; measure pin 1 to pin 2 with the inverter off.
 - Enable input: one maintained manual switch per pack, from the enable pin to that pack's ground. The module does not drive it. The switch is the hard off for that pack, and it is what wakes the pack so the module gets power.
 - CAN1 transmit allowlist: `CANbus-details.md` section 6.
 
 ### 3.4 Power
 
-Each module is powered only by its own pack's switched 12 V output (pin 3). A pack's 12 V output is off while it sleeps [C], so a sleeping pack's module is off and holds nothing closed. The module's draw is insignificant against the 12 V output (owner). Power disappears the instant the enable switch opens, so the firmware keeps no storage write pending longer than it must.
+Each module is powered only by its own pack's switched 12 V output (pin 3). A pack's 12 V output is off while it sleeps [C], so a sleeping pack's module is off and holds nothing closed. In normal service neither pack sleeps: each module's keep-alive holds its pack awake (owner). The module's draw is insignificant against the 12 V output (owner). Power disappears the instant the enable switch opens, so the firmware keeps no storage write pending longer than it must.
 
 ### 3.5 What this design changes against v0.4
 
@@ -99,7 +135,7 @@ Each module is powered only by its own pack's switched 12 V output (pin 3). A pa
                              │
                        RS485 #1 (interpack link, A and B pair)
                              │
- pack B ── CAN1, CAN2 ── module B ── RS485 #2 ── unused, or inverter monitoring port (section 10)
+ pack B ── CAN1, CAN2 ── module B ── RS485 #2 ── unused
 ```
 
 - **Primary**: the module whose second RS485 port goes to the inverter's BMS port. It polls the other modules, aggregates the bank (8.1), answers the inverter (section 9), and decides which pack closes first onto a dead bus (section 6).
@@ -107,11 +143,7 @@ Each module is powered only by its own pack's switched 12 V output (pin 3). A pa
 - Each module has a link address, 1 for the primary and 2 upward for followers, and the count of packs in the bank. Both are set on the setup page.
 - Every module joins Wi-Fi and serves its own page. The primary's page shows the whole bank.
 
-The second RS485 port on a follower is free. Three uses compete for it, and the owner picks (section 16):
-
-1. Leave it unused, as planned.
-2. Wire it to the inverter's monitoring port, if that is a separate port from the BMS port (section 10). This is the proposal.
-3. Wire it to the same BMS pair as the primary's, as a standby. RS485 allows several devices on one pair. The follower listens and takes over as primary when the primary has been silent on the interpack link for a set time. This removes dependence 5 in 3.5 and costs an election rule that must never let two modules answer at once.
+The second RS485 port on a follower is unused (owner's decision). Two consequences follow. The modules hold no Modbus conversation with the inverter, so inverter monitoring and settings (section 10) need another device, and the DC bus reading from register 0x101 is not available to section 6. The inverter depends on the primary's pack being awake (3.5, item 5). The port stays on the board, so either can be revisited without new hardware.
 
 ## 5. Keep-alive and contactor control
 
@@ -198,7 +230,7 @@ Current sign and limit direction are unverified [I].
 - Any pack fault: zero limits for that pack. If no valid closed pack remains, the primary reports zero bank limits.
 - A follower whose link data is stale drops out of the aggregate. The primary reports from the packs it can still see and raises an alarm. A closed pack it cannot see keeps sharing the current, so the limit the inverter obeys is the lower, safer one. That pack's own BMS still protects it.
 - Startup: report zero limits until at least one pack is closed and valid.
-- A crash must produce silence on RS485, not stale values. The Pylontech responder answers only from data refreshed within the stale limit. The inverter stops on loss of BMS communication only if its BMS-error-stop setting is on (register E214, default off in the register table); set it at commissioning and verify on the bench.
+- A crash must produce silence on RS485, not stale values. The Pylontech responder answers only from data refreshed within the stale limit. [?] Whether the inverter then stops is doubtful. The manual's fault table lists fault 49, BMS communication error, as not affecting the output, and its settings menu shows no stop-on-communication-loss option. The register table has E214 BmsErrStopEnable, default off, which no module can write because none is on the monitoring port. Test on the bench what the inverter does when the primary goes silent. If it carries on, the protection left is each pack's own BMS, and the inverter's own voltage limits must be set inside the packs' limits.
 - Loss of CAN2 data changes the page only. No control decision uses CAN2 data.
 
 ## 9. Inverter BMS port
@@ -208,7 +240,8 @@ Pylontech over RS485. The primary answers the inverter's polls.
 1. Obtain the official Pylontech RS485 protocol document. Record the version in `docs/protocols.md`. Do not reconstruct frames from memory.
 2. Present one aggregated virtual pack.
 3. The reported battery type is 14S ternary lithium; the inverter setting is E004 = 13. [I] reading of the owner's note that the BMS reports its type; confirm.
-4. Inverter settings for this link: E215 BmsCommEnable = 1 (RS485), E214 BmsErrStopEnable = 1, and E21B Rs485BmsProtocol set to the Pylontech value. [?] The table gives E21B a range of 0 to 30 and a default of 7 without naming the protocols. Find the mapping in the inverter manual, or read the register while the front-panel menu changes. Do not assume 7 is Pylontech.
+4. Inverter settings for this link, from the front panel per the manual: [11] battery type N14 (ternary lithium, 14 series; default constant-voltage charge 57.6 V, adjustable), [23] RS485-2/CAN communication = RS485, [24] BMS protocol = PLN (Pylontech), [32] RS485 ID. The Modbus equivalents in the register table (E004, E215, E21B, E214) are unverified on this inverter. [?] The table gives E21B a range of 0 to 30 and a default of 7 without naming the protocols; read it after setting [24] to PLN.
+5. The BMS port is the socket marked RS485-2/CAN. The manual notes it cannot be used for monitoring while BMS communication is enabled.
 
 Acceptance: the target inverter shows battery voltage, SOC, and charge and discharge limits from the primary, and obeys a limit change.
 
@@ -234,7 +267,7 @@ Only one Modbus master can use a port. If the owner would rather run SolarAssist
 
 ### 10.2 Which port
 
-The plan gives each module one inverter-facing RS485 port, and the inverter needs a BMS conversation (the module answers) and a monitoring conversation (the module asks). These are different protocols and cannot share a pair. [?] Whether the SPH6548P has two separate RS485 ports is unknown. If it has, the proposal is module A on the BMS port and module B's otherwise unused port on the monitoring port (section 4). If it has one, the BMS protocol keeps it and inverter monitoring is dropped or left to another device.
+The inverter needs a BMS conversation (the module answers) and a monitoring conversation (the module asks). These are different protocols and cannot share a pair. The inverter has two sockets: RS485-2/CAN for the BMS, and RS485-1 for the vendor's monitoring protocol (pin 1 RS485-A, pin 2 RS485-B, pin 7 5 V, pin 8 GND). The primary's inverter port carries the BMS protocol, and the follower's second port is unused (section 4), so no module talks to the inverter's monitoring port. Sections 10.3 to 10.5 describe that link for whichever device takes it: SolarAssistant, Home Assistant with a serial adapter, or a module at a later date. The modules publish battery data over MQTT either way.
 
 ### 10.3 The Modbus monitoring protocol (SRNE table V2.00)
 
@@ -285,7 +318,7 @@ Registers to read:
 
 3. **Commissioning settings**, written once and then checked at every start: E004 battery type, E003 rated voltage, E214, E215, E21B (section 9), and the voltage thresholds E005 to E00E against the pack's own limits (`CANBUS_PROTOCOL.md` section 6.3).
 
-[?] Whether the SPH6548P implements the timed windows, peak clipping, E42A BattForGridPowerEn or E42C ZeroExportPower is unknown; verify each before designing around it.
+The installed inverter is an Anenji SPI4836M80-300P (owner), one of the four models the manual covers. Its battery cable table lists 85 A rated battery discharge current, 80 A maximum charging current and a 100 A two-pole breaker. Earlier drafts named an SPH6548P, which was wrong. [?] Whether the register table applies to this inverter at all is unverified. [?] Whether it implements the timed windows, peak clipping, E42A BattForGridPowerEn or E42C ZeroExportPower is unknown; verify each before designing around it.
 
 ### 10.5 Write policy
 
@@ -359,14 +392,14 @@ Full list: `CANBUS_PROTOCOL.md` section 7. Any frame on `0x0CFF00F3`, even an un
 ### 12.2 The three positions
 
 - **A. No transmit path.** Leave the CAN2 transmit line unconnected, as v0.4 did. Nothing can ever be written; the event log stays unreadable; a latched fault means bench work with the Raspberry Pi tool.
-- **B. Hardware switch plus firmware rules.** The proposal, below.
+- **B. Hardware switch plus firmware rules.** Chosen by the owner: the switch is fitted. Details below.
 - **C. Firmware rules only.** Transmit line always connected, protection by login alone. Not proposed: a firmware fault or a stolen password then reaches the pack's stored settings.
 
-### 12.3 Proposal B
+### 12.3 Position B
 
 Gates, all required:
 
-1. The maintenance switch. It sits in series with the CAN2 transmit line, and the transceiver's input is pulled to its idle level on the transceiver side. With the switch off there is no electrical path from the microcontroller to the bus. A second pole or a sense wire tells the firmware the switch position.
+1. The maintenance switch. It sits in series with the CAN2 transmit line, and the transceiver's input is pulled to its idle level on the transceiver side. With the switch off there is no electrical path from the microcontroller to the bus. The firmware reads the switch position through the transmit pin itself (3.2).
 2. Override-level access on that pack's own module (section 11.2).
 3. The pack is in Idle, its contactors are open and its current reads zero on CAN1.
 4. The command is on the allowed list and its value is inside the module's own range for it.
@@ -425,7 +458,7 @@ Served by every module over Wi-Fi.
 5. Second module, interpack link, the full connect check, aggregation, safety. Bench with two packs.
 6. Pylontech RS485 and the bench against the inverter. Real packs, one then two.
 7. Modbus monitoring link and MQTT. Inverter settings writes after that.
-8. Maintenance mode, read commands first, if the owner chooses position B in section 12.
+8. Maintenance mode, read commands first.
 9. Charge-mode switching for balancing.
 
 ## 16. Decisions for the owner
@@ -440,13 +473,13 @@ Hardware and pack:
 
 Inverter:
 
-6. Are the inverter's BMS port and Modbus monitoring port the same RS485 port or two (10.2). What does E21B = 7 select (section 9).
-7. Use of the follower's second RS485 port: unused, monitoring, or standby for the BMS port (section 4).
+6. Decided by the manual: the BMS port (RS485-2/CAN) and the monitoring port (RS485-1) are separate sockets. Still open: what the inverter does when BMS communication stops (8.2).
+7. Decided: the follower's second RS485 port is unused (section 4).
 8. Inverter monitoring by the modules, or by SolarAssistant on that port with the modules publishing battery data only (10.1).
 9. Where rules by time and state of charge live: Home Assistant through MQTT, or the module (10.1).
-10. Which inverter settings go on the write allowlist (10.4), and whether peak clipping (E21D) works on the SPH6548P.
+10. Which inverter settings go on the write allowlist (10.4), and whether peak clipping (E21D) works on this inverter.
 
 Security and configuration:
 
 11. The five choices in 11.4: open View, HTTPS, secure boot and flash encryption, network placement, and whether override needs a physical switch.
-12. Pack configuration writes: position A, B or C (12.2), and under B the per-command table (12.3).
+12. Pack configuration writes: position B is chosen (12.2). Still open: the per-command table (12.3).

@@ -77,13 +77,11 @@ What transmitting risks:
 - Any `0x0CFF00F3` frame, even an unknown command, enters service mode and drops the contactors until command `0x00` or a fault reset [C]. Under inverter load, that is a hard disconnect.
 - Lasting changes: `0xC7` erases the event log; `0xD3` switches all protection thresholds to another variant; `0xEC` with a wrong gain corrupts current readings and the protections using them; `0xC6` changes stored identity [C].
 
-Wiring, if transmit is built:
+Wiring (the owner has chosen to fit the switch):
 
 1. A maintained maintenance switch sits in series between the microcontroller's CAN2 transmit pin and the transceiver's input. A pull-up on the transceiver side holds the input at its idle level when the switch is off. Off means no electrical path to the bus, through boot, crashes and normal operation.
-2. A second pole of the switch, or a sense wire, goes to a microcontroller input so the firmware knows the position.
+2. No sense wire is needed. Outside maintenance mode the firmware holds the transmit pin as an input with its weak pull-down on: high means the switch is on, low means off ([`SPEC-inverter-bridge.md`](SPEC-inverter-bridge.md) section 3.2).
 3. The SN65HVD230's own mode pin could silence the driver, but these boards tie it to ground through a resistor [I], so using it means modifying the board. The series switch needs no modification.
-
-If transmit is not built, leave the transmit pin unconnected and fit the pull-up alone.
 
 Firmware rules, in brief (full list in the spec): the controller stays in listen-only mode outside maintenance mode; maintenance mode refuses entry while the contactors are closed or current flows (CAN1 `0x112`); exit always sends command `0x00`, then returns to listen-only; the module refuses to let the pack run while the switch is on; at least 50 ms between commands [C].
 
