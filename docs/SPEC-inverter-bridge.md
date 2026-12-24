@@ -1,191 +1,452 @@
-# Inverter bridge: spec
+# Pack communication module: spec
 
-Status: draft v0.3. Written for an agent picking this up cold.
+Status: draft v0.5. Written for an agent picking this up cold.
 
-This is the plan for the layer that sits between the Vanguard packs and a hybrid inverter. It covers only what is not built yet. Pack protocol facts live in [`../CANBUS_PROTOCOL.md`](../CANBUS_PROTOCOL.md), the pack-side service in [`../bridge/README.md`](../bridge/README.md), and the decoder and local web page in [`../app/README.md`](../app/README.md). Do not copy their content here; link to it.
+v0.5 replaces the single ESP32-P4 bridge of v0.4 with one small module per battery pack. Each module is a Seeed XIAO ESP32-C6 with two CAN transceivers and two RS485 transceivers. Sections 11 (security), 12 (pack configuration writes) and 10 (monitoring and inverter control) state a proposal and the choices still open; section 16 collects every decision the owner has to make.
 
-Tags match the protocol document: **[C]** confirmed, **[I]** inferred, **[?]** unknown. Untagged statements come from the owner or a cited document. Do not promote an inference to a fact without evidence. Nothing has yet been checked against a live pack.
+Pack protocol facts live in [`../CANBUS_PROTOCOL.md`](../CANBUS_PROTOCOL.md), bus and wiring rules in [`CANbus-details.md`](CANbus-details.md), pinouts in [`../analysis/hardware_connectors.md`](../analysis/hardware_connectors.md). The Python decoder and simulator in [`../app/`](../app/README.md) are the reference for frame decoding, and the Raspberry Pi service in [`../bridge/`](../bridge/README.md) stays a bench tool. Neither is part of the installed system. Do not copy the content of those documents here; link to it.
+
+Tags match the protocol document: **[C]** confirmed, **[I]** inferred, **[?]** unknown. Untagged statements come from the owner or a cited document. Do not promote an inference to a fact without evidence.
 
 ## 1. Purpose
 
-Make Vanguard lithium packs (Club Car fleet packs, first target Fi3.8, model 80090401) look like one ordinary lithium BMS to a hybrid inverter, and control when each pack's contactors close.
+Make a bank of Vanguard lithium packs (Club Car fleet packs, Fi3.8, model 80090401) look like one ordinary lithium BMS to a hybrid inverter, control when each pack's contactors close, and show every cell-group voltage of every pack on a web page over Wi-Fi.
 
-- Inputs: 1 to N Vanguard packs.
-- Output to inverter: Pylontech-style BMS protocol over RS485 first. The inverter also accepts CAN, so Pylontech CAN is a later option.
-- Side function: web page (Wi-Fi) and BLE for status and config.
-- Safety function: a pre-connect voltage gate, so no pack's contactors close into a bank it is not matched to (section 4).
+- One module per pack. The design target is two packs; nothing in it stops at two.
+- Inputs: each pack's two CAN buses, read by that pack's own module.
+- Between modules: one shared RS485 link.
+- To the inverter: one RS485 port on one module, speaking a Pylontech-style BMS protocol. A second inverter link for monitoring and settings is proposed in section 10.
+- Web page: bank status, per-pack status, all cell-group voltages and temperatures, the connect decision for each pack.
+- Safety function: a pre-connect voltage check, so no pack's contactors close into a bus it is not matched to (section 6).
 
-The bridge does not carry power. It reads, reports, and keeps packs awake.
+A module does not carry power. It reads, reports, and permits or withholds contactor closing for its own pack.
 
-Out of scope: power switching hardware, pack fusing and busbars, charger control, inverter selection. Degraded operation (one pack missing) is acceptable. The die-cast vehicle module on top of each pack is scrap and is removed; the pack's own connector is the interface.
+Out of scope: busbars, charger control, inverter selection, changes to the pack firmware. Each pack needs its own fuse or breaker between its terminal and the bus, because the other pack can feed a fault; no module provides it, and two packs are not connected together without it. Operation with one pack missing is acceptable. The die-cast vehicle module on top of each pack is scrap and is removed; the pack's own 20-pin connector is the interface.
 
 ## 2. BMS findings
 
-- Pinouts and the unresolved 12 V path are in `analysis/hardware_connectors.md`.
+- Each pack has two CAN buses, both classic CAN at 500 kbit/s [C].
+  * CAN1 (pins 15, 16; 11-bit IDs): keep-alive and control from the host; current, limits, status, pack and output voltage, SOC, highest and lowest cell, temperature extremes, faults.
+  * CAN2 (pins 4, 5; 29-bit IDs): the 14 cell-group voltages, 14 temperatures, status words, and a maintenance command channel.
+- Two packs cannot share a bus. Both send identical IDs on CAN1 and on CAN2 (source address `0xF3`) [I]. One module per pack gives every bus its own controller.
+- The pack closes its own contactors. The host sends `0x105` at least once per second, with D1 bit 4 set, to permit it. Without bit 4 the pack stays awake with contactors open. Stopping `0x105` opens them within about 1 s, and the pack sleeps after about 5 minutes [C].
+- The pack's own precharge does not protect a parallel connection. It closes the second contactor once the output side reaches 70 % of pack voltage [C], which a bus already held up by another pack always satisfies. The check in section 6 is the only protection against closing two mismatched packs together.
+- A hardware enable input must be held asserted before the pack wakes or closes [C/I]. Which connector pin it is has not been mapped (`CANbus-details.md` section 3).
+- Pack data is broadcast. Nothing is requested. Voltage is available with contactors open [C].
+- Any frame sent to the CAN2 maintenance ID `0x0CFF00F3` opens the contactors [C]. Some of those commands rewrite stored pack configuration (`CANBUS_PROTOCOL.md` section 7).
+- Charge and discharge are separate modes, selected by `0x105` D0 bits 0-1. Changing the bits while running leaves the contactors closed: neither path resets the contactor sequence (state byte `0x1622`). To charge, firmware `FUN_rom_00654c` calls `00565a`, then `00594c`. To discharge, `FUN_rom_006616` calls `005690`, then `005b2c`. A failed fault or temperature check at the change still opens them, as does entering discharge mode with a cell below the low limit (`005b2c` calls `005218`, 2500 mV in variant 0). Balancing runs only in charge mode. [C] Not bench tested.
 
-- **Each pack has two CAN buses.**  
-A bridge only requires CAN11. The current bridge service uses both HAT channels for one pack, so N packs need N CAN11 channels, from more HATs or another CAN interface. [I]
+## 3. The module
 
-  * Vehicle bus: CAN11 carries current, limits, status, pack and output voltage, SOC, cell and temperature extremes, faults. (11-bit IDs)
-  * CAN (CANH/CANL) adds per-cell data and a maintenance channel. (29-bit J1939-style)
-  
-- Multiple packs cannot coexist on a CAN bus. CAN11 frames have no source address. [I]
-- The pack closes its own contactors. The host sends `0x105` at least once per second to permit it. Stopping `0x105` opens them within about 1 s. Contactors close after the BMS runs precharge and voltage checks [C]
-- A hardware enable input must be asserted before the pack can be awoken. [C/I]
-- Pack data is broadcast. Nothing is requested.
-- Voltage is available with contactors open. [C]
-- Charge and discharge are separate modes. Changing mode needs STOP then START, which opens the contactors. [C]
+### 3.1 Parts
 
-## 3. Platform
+| Part | Quantity | Notes |
+|---|---|---|
+| Seeed XIAO ESP32-C6 | 1 | Wi-Fi built in, two classic-CAN (TWAI) controllers, two full UARTs, 11 edge pins, USB-C |
+| SN65HVD230 CAN transceiver board (AITRIP) | 2 | 3.3 V, not isolated. These boards normally carry a 120 Ω termination resistor [I]; see 3.3 |
+| RS485 converter board, hardware automatic flow control, 3.3 V or 5 V | 2 | not isolated. Direction switches itself, so no direction pin. Run at 3.3 V: the microcontroller's pins are not 5 V tolerant |
+| Buck converter, 12 V to 5 V | 1 | fed from the pack's switched 12 V output |
+| Maintenance switch, maintained | 1 | in series with the CAN2 transmit line (section 12). Fitted only if the owner decides pack configuration writes are wanted |
+| Push button, momentary | 1 | proves a person is standing at this pack (section 11) |
 
-Raspberry Pi 4 with the Waveshare 2-CH CAN FD HAT (MCP2518FD), Python, SocketCAN. Setup is in the bridge README.
+Every module is the same hardware and runs the same firmware. Its role comes from stored configuration (section 4). Firmware is C on ESP-IDF; pin the ESP-IDF version in the firmware README.
 
-Still to choose:
+### 3.2 Pin allocation
 
-- RS485 adapter: Isolated USB-to-RS485 with screw terminals. For the inverter's BMS port
-- Watchdog: Enable the Pi hardware watchdog.
-- More CAN channels: A third and further channel for N packs and for Pylontech CAN.
+Both CAN controllers and both UARTs route to any pin. The proposal below uses the edge pins only. Check it against Seeed's pinout before building, and record the final map in the firmware README. [I]
 
-## 4. Pre-connect voltage gate
+| Function | Peripheral | XIAO pins |
+|---|---|---|
+| Pack CAN1 | CAN controller 0, transmit and receive | D8 TX, D9 RX |
+| Pack CAN2 | CAN controller 1, listen-only unless in maintenance mode | D10 TX, D3 RX |
+| Interpack RS485 | UART 1 | D4 TX, D5 RX |
+| Inverter RS485 | UART 0 | D6 TX, D7 RX |
+| Maintenance switch sense | input | D0 |
+| Presence button | input | D1 |
+| Spare | | D2 |
 
-No pack receives `START` until its voltage is within `dv_close` of the bank, or of the DC bus for the first pack. The web page's Start button goes through the same check.
+The firmware console uses the USB port, which leaves both UARTs free.
 
-- Pack voltage: `0x112` B4-B5. Bank voltage: the closed packs, or inverter register 0x101 for the first pack (6.1).
-- `dv_close`: config, per pack pair. Placeholder 1.0 V. Set it from measured wiring resistance and the contactor and fuse ratings; inrush is roughly dV divided by resistance. [I]
-- First pack on a dead bus: start, and the pack precharges itself.
-- Pack outside tolerance: stays open. Higher than the bank, allow charge and hold discharge at zero. Lower, the reverse. Owner confirms.
-- A pack that opens on a fault restarts only after it passes again.
-- Manual override: its own config switch, with an on-screen warning.
+### 3.3 Wiring rules
+
+- Ground. The module's ground is its own pack's signal ground (pin 6 or 14). Both CAN transceivers sit on that one ground, so the CAN side needs no isolation. The cross-pack ground problem that v0.4 solved with isolated CAN transceivers no longer exists on CAN.
+- RS485 crosses between packs and to the inverter, and these transceivers are not isolated. Wire the interpack link as the A and B pair only, with no ground conductor between modules. The packs' negatives already join at the DC bus, and RS485 tolerates a ground difference of −7 V to +12 V, far more than the drop along a battery cable. A ground conductor between modules would give bus current a second path through signal wiring, and if a pack's signal ground sits on the cell side of its current shunt it would bypass the shunt [I].
+- Measure before trusting that rule: whether each pack's signal ground is continuous with its negative terminal, and on which side of the shunt. The contactors are in the positive lead (owner), so the negative side is never switched. If signal ground turns out to float from the negative terminal, the modules have no common reference and the link needs one; decide then between a ground conductor and isolated RS485 boards.
+- Inverter port: find out whether the inverter's RS485 port is isolated from its battery negative [?]. Same rule, same fallback.
+- A grounded computer on a module's USB port ties that pack's signal ground to mains earth. With packs on an inverter, use a laptop on battery or a USB isolator.
+- CAN termination. Each bus is a short point-to-point run from pack to module. Measure CANH to CANL at the pack with everything off. If the pack already terminates [?], keep the transceiver board's resistor; if not, the board's resistor is the only termination and a second 120 Ω goes at the pack end.
+- RS485 termination. 120 Ω at the two ends of the interpack run and nowhere else. If the converter boards carry a termination resistor, remove it from any module in the middle of a run of three or more.
+- Enable input: one maintained manual switch per pack, from the enable pin to that pack's ground. The module does not drive it. The switch is the hard off for that pack, and it is what wakes the pack so the module gets power.
+- CAN1 transmit allowlist: `CANbus-details.md` section 6.
+
+### 3.4 Power
+
+Each module is powered only by its own pack's switched 12 V output (pin 3). A pack's 12 V output is off while it sleeps [C], so a sleeping pack's module is off and holds nothing closed. The module's draw is insignificant against the 12 V output (owner). Power disappears the instant the enable switch opens, so the firmware keeps no storage write pending longer than it must.
+
+### 3.5 What this design changes against v0.4
+
+1. **Every bus is watched continuously.** v0.4 shared one CAN controller between two packs' CAN2 buses by turns. Each module now has a controller on each of its pack's buses, so cell data never pauses and one-off frames are not missed.
+2. **A crash opens one pack.** A module that resets stops `0x105` to its own pack only. The other packs keep running.
+3. **CAN2 transmit is physically possible.** v0.4 left the CAN2 transmit line unconnected, which ruled out reading the event log, clearing a latched fault, or changing pack configuration. This design can do all three. Whether it should, and behind what, is section 12.
+4. **Coordination now crosses a wire.** The voltage check compares packs that sit on different modules. The interpack link carries that comparison, and the rules for a silent link are in section 6.
+5. **The inverter depends on one module.** Only the module wired to the inverter's BMS port can answer it. If that pack sleeps, the inverter loses its battery data even though another pack is healthy (section 4 gives the option that removes this).
+6. **The decoder exists twice.** The Python decoder is the reference and the firmware reimplements it in C. Shared test vectors keep them in agreement (section 14).
+
+## 4. Topology and roles
+
+```
+ pack A ── CAN1, CAN2 ── module A ── RS485 #2 ── inverter BMS port
+                             │
+                       RS485 #1 (interpack link, A and B pair)
+                             │
+ pack B ── CAN1, CAN2 ── module B ── RS485 #2 ── unused, or inverter monitoring port (section 10)
+```
+
+- **Primary**: the module whose second RS485 port goes to the inverter's BMS port. It polls the other modules, aggregates the bank (8.1), answers the inverter (section 9), and decides which pack closes first onto a dead bus (section 6).
+- **Follower**: every other module. It answers the primary's polls and controls its own pack.
+- Each module has a link address, 1 for the primary and 2 upward for followers, and the count of packs in the bank. Both are set on the setup page.
+- Every module joins Wi-Fi and serves its own page. The primary's page shows the whole bank.
+
+The second RS485 port on a follower is free. Three uses compete for it, and the owner picks (section 16):
+
+1. Leave it unused, as planned.
+2. Wire it to the inverter's monitoring port, if that is a separate port from the BMS port (section 10). This is the proposal.
+3. Wire it to the same BMS pair as the primary's, as a standby. RS485 allows several devices on one pair. The follower listens and takes over as primary when the primary has been silent on the interpack link for a set time. This removes dependence 5 in 3.5 and costs an election rule that must never let two modules answer at once.
+
+## 5. Keep-alive and contactor control
+
+One control task per module, the only code that transmits on the pack's CAN1.
+
+- Whenever the module runs it sends `0x105` every 100 ms. This keeps the pack awake and the module powered.
+- Idle: D1 = `0x01` (no enable; request the gated frames `0x510`, `0x512`, `0x513`, `0x51D`). Run: D1 = `0x11`. Only the connect check (section 6) may select Run.
+- D0 bits 2, 4, 6 (auxiliary outputs) and D1 bit 2 (20-minute timeout) are always 0.
+- The frame is built and sent from the control task's own loop, after that loop has checked fresh pack data. Never from a timer or interrupt that could outlive a hung task. A hardware watchdog resets the chip if the loop stalls.
+- After any reset the module starts its pack in Idle and runs the connect check again.
+- Never sent: `0x515` (sleep) and `0x614` (bootloader entry).
+- Run is refused while the maintenance switch is on (section 12).
+- [?] Mode bits (D0 bits 0-1) for a bank that both charges and discharges. All closed packs use the same mode; the primary decides it and sends it on the interpack link. Candidate rule: discharge mode by default, charge mode while bank current shows charging for longer than a configured time, so balancing gets to run. Settle on the bench, including a mode change under load and which protections apply in each mode.
+
+## 6. Pre-connect voltage check
+
+No pack is switched to Run until its module knows the state of the DC bus and the pack is within `dv_close` of it. The web page's Start button goes through the same check. The decision is always made by the pack's own module from its own pack data; nothing received over a wire or over Wi-Fi can force Run.
+
+Each module classifies the bus:
+
+- **Live**: a peer reports closed contactors in data newer than the stale limit. Bus voltage is that peer's pack voltage (`0x112` B4-B5).
+- **Dead**: every configured peer reports open contactors in fresh data.
+- **Unknown**: any configured peer's data is stale.
+
+Rules:
+
+- Live: Run if the pack is within `dv_close` of the bus. Otherwise stay in Idle; the closed packs carry the load until charge or discharge brings this pack within tolerance, then it joins.
+- Dead: Run only while holding the first-close grant. The primary gives the grant to one module at a time and it expires after a few seconds. The first pack onto a dead bus precharges the inverter's input itself. Which pack gets the grant: the higher voltage when the inverter is about to discharge, the lower when it is about to charge. Owner confirms.
+- Unknown: no new close. A pack that is already closed stays closed, because the packs were matched when it closed and opening under load is the worse outcome.
+- A bank configured as one pack has no peers; its bus counts as dead and it needs no grant.
+- A pack that opens on a fault goes to Idle and rejoins only after it passes the check again.
+- Stale CAN1 data from the module's own pack (default 3 s) blocks any new close.
+- `dv_close`: config. Placeholder 1.0 V. Set it from measured wiring resistance and the contactor and fuse ratings; inrush is roughly the voltage difference divided by the loop resistance. [I]
 - Log each decision with the voltages used.
 
-To settle on a bench:
+A peer whose pack is switched off looks the same on the link as a broken link: silence. Under the rules above the remaining pack then cannot start from open until a person tells its module the other pack is off (an Operate action, section 11), or uses the manual override (Override level). Two bench results would make the check local and remove that step:
 
-- [?] Which `0x105` mode keeps contactors closed for a bank that both charges and discharges.
-- [?] Whether output-side voltage (`0x112` B6-B7) reads the bank while the pack is open. If not, commissioning measures each pack by hand.
+- [?] Whether output-side voltage (`0x112` B6-B7) reads the bus while the pack is open. If it does, each module measures the bus itself: near zero is dead, anything else is live at that voltage, and the interpack link becomes a cross-check and the carrier of the first-close grant only. This is the most valuable open bench test in the design.
+- [?] Accuracy of two packs' voltage readings against one meter. The difference between two packs' own readings carries both errors; `dv_close` must allow for it.
 
-## 5. Software architecture
+The inverter's own DC bus reading (register 0x101, section 10) is a third source when the monitoring link is fitted.
 
-Existing pieces: `vanguard.decoder` turns frames into signals, `vanguard_bridge` is the only transmitter, `vanguard.web` is the local page.
+## 7. Interpack link
 
-New pieces:
+RS485, half duplex, one pair shared by all modules. The primary is the only device that starts an exchange; followers answer. Proposal: 115200 baud, Modbus-RTU framing (address, function, data, CRC-16), so one framing codec serves this link and the inverter monitoring link. The register-level layout is written with the firmware in `docs/interpack-link.md` and carries a version number.
 
-- `bank`: aggregation (5.1) and the connect gate (section 4).
-- `safety`: limit derating and fail-safe (5.2).
-- `inverter_emulator_*`: pluggable output protocols (section 6).
-- `inverter_modbus`: Modbus-RTU master for the monitoring protocol (6.1), read-only by default.
-- `ble`, plus the inverter-facing parts of the web page.
-- `config`: JSON on disk, schema versioned.
+- Each poll returns the follower's status: pack voltage, output-side voltage, current, SOC, limits, contactor state, faults, mode, and the age of its CAN1 and CAN2 data. Target: every follower polled at least every 200 ms.
+- Cell-group voltages and temperatures are fetched at a slower rate for the bank page.
+- The primary broadcasts bank state: which packs are closed, bus voltage, the charge or discharge mode, and the first-close grant.
+- Requests the primary may pass on from its page: Start (a request; the follower still runs its own check) and Stop (always honoured).
+- Never carried: manual override, maintenance commands, configuration, firmware. Those happen only on the affected pack's own module.
+- The link is a wire inside the installation and is not authenticated. The line above is what makes that acceptable: the worst a false frame can do is stop a pack or withhold a close.
+- A follower that hears no poll for the stale limit treats every peer as stale (section 6) and shows it on its page.
 
-Open design question: the bridge serves exactly one controlling client, and that is the web page. The inverter emulator and the gate also need pack data, and the gate needs `START`. Either a single process owns the one client connection and serves both the web page and the emulator, or the bridge gains read-only observers. Decide before building. The bridge's one-writer safety rule should not change.
+## 8. Firmware architecture
 
-### 5.1 Aggregation (packs in parallel on one DC bus)
+Modules, each testable on a development computer without the board where marked (host):
 
-PackState fields come from the decoder: voltage, current, SOC, SOH, cell min/max, temperature min/max, charge and discharge limits, fault bytes, contactor state. Fields a pack does not report are marked absent, not zero. Current sign and limit direction are unverified [I].
+- `can1`: driver for controller 0, the transmit allowlist, the control task (section 5).
+- `can2`: driver for controller 1, listen-only in normal operation; the maintenance path if it is built (section 12).
+- `decode` (host): frames to signals, ported from `vanguard.decoder`. Fields a pack does not report are marked absent, not zero.
+- `link` (host for framing): the interpack link, primary and follower sides (section 7).
+- `bank` (host): aggregation (8.1) and the connect check (section 6).
+- `safety` (host): stale-data and fault handling (8.2).
+- `pylon` (host for framing): the Pylontech RS485 responder (section 9).
+- `modbus` (host for framing): Modbus-RTU master for the inverter's monitoring port (section 10), read-only by default.
+- `web`: HTTP server, JSON status, static page, sessions (sections 11 and 13).
+- `mqtt`: optional publisher to a broker on the local network (section 10).
+- `config`: stored in the chip's non-volatile storage, schema versioned.
+
+### 8.1 Aggregation (packs in parallel on one DC bus), done by the primary
+
+Current sign and limit direction are unverified [I].
 
 - Voltage: mean of closed packs. Current: sum. SOC: capacity-weighted mean using per-pack capacity from config.
 - Charge voltage limit: minimum across closed packs. Per-cell target is in `0x51D` B4-B5 and the limits in `0x512`; pack maximum is 14 times the cell value, about 58.8 V [C].
-- Charge and discharge current limits: sum of per-pack limits of closed packs (`0x111`), times a configurable margin.
-- Cell and temperature min/max: global across closed packs. Alarms: OR.
-- Only packs with closed contactors count toward limits. Packs held open appear in the page but are not reported to the inverter.
+- Charge and discharge current limits: the lowest per-pack limit (`0x111`) times the number of closed packs, times a configurable margin. Parallel packs do not share current equally, so a plain sum of limits would let the weaker pack be overdriven.
+- Cell and temperature extremes: across closed packs, from CAN1. Alarms: OR.
+- Only packs with closed contactors and fresh data count. A pack held open appears on the page but is not reported to the inverter.
 
-### 5.2 Safety
+### 8.2 Safety
 
-- Stale data (default 3 s): that pack's limits go to zero and a protect flag is raised.
-- Any pack fault: zero limits for that pack. If no valid closed pack remains, report zero bank limits.
+- Stale CAN1 data on a module (default 3 s): that pack's limits go to zero, a protect flag is raised, and the pack goes to Idle.
+- Any pack fault: zero limits for that pack. If no valid closed pack remains, the primary reports zero bank limits.
+- A follower whose link data is stale drops out of the aggregate. The primary reports from the packs it can still see and raises an alarm. A closed pack it cannot see keeps sharing the current, so the limit the inverter obeys is the lower, safer one. That pack's own BMS still protects it.
 - Startup: report zero limits until at least one pack is closed and valid.
-- A crash must produce silence on RS485, not stale values. Use the software watchdog and the Pi hardware watchdog. The inverter stops on BMS comm loss only if its BMS-error-stop setting is on (register E214, section 6.1) [I]; verify on the bench.
-- Pack-side safety (transmit allowlist, STOPPED default, heartbeat watchdog) stays in the bridge service and is not repeated here.
+- A crash must produce silence on RS485, not stale values. The Pylontech responder answers only from data refreshed within the stale limit. The inverter stops on loss of BMS communication only if its BMS-error-stop setting is on (register E214, default off in the register table); set it at commissioning and verify on the bench.
+- Loss of CAN2 data changes the page only. No control decision uses CAN2 data.
 
-## 6. Inverter-side protocol
+## 9. Inverter BMS port
 
-Start with Pylontech. The inverter takes Pylontech over RS485 or CAN.
+Pylontech over RS485. The primary answers the inverter's polls.
 
-1. Obtain the official Pylontech RS485 protocol document (and the CAN one for later). Record the version in `docs/protocols.md`. Do not reconstruct frames from memory.
-2. Implement `inverter_emulator_pylon_rs485` first, then `inverter_emulator_pylon_can`. JK RS485 is optional and later, for monitoring tools.
-3. Multi-pack presentation, selectable. Mode A (default): one aggregated virtual pack. Mode B: N module addresses, if the protocol supports a stack.
-4. The reported battery type is 14S ternary lithium; the inverter setting is E004 = 13. [I] reading of the owner's note that the BMS reports its type; confirm.
+1. Obtain the official Pylontech RS485 protocol document. Record the version in `docs/protocols.md`. Do not reconstruct frames from memory.
+2. Present one aggregated virtual pack.
+3. The reported battery type is 14S ternary lithium; the inverter setting is E004 = 13. [I] reading of the owner's note that the BMS reports its type; confirm.
+4. Inverter settings for this link: E215 BmsCommEnable = 1 (RS485), E214 BmsErrStopEnable = 1, and E21B Rs485BmsProtocol set to the Pylontech value. [?] The table gives E21B a range of 0 to 30 and a default of 7 without naming the protocols. Find the mapping in the inverter manual, or read the register while the front-panel menu changes. Do not assume 7 is Pylontech.
 
-Acceptance: the target inverter shows battery voltage, SOC, and charge and discharge limits from the bridge, and obeys a limit change.
+Acceptance: the target inverter shows battery voltage, SOC, and charge and discharge limits from the primary, and obeys a limit change.
 
-### 6.1 The Modbus monitoring protocol (SRNE table V2.00)
+## 10. Monitoring and inverter control
+
+### 10.1 The model: what SolarAssistant does
+
+SolarAssistant is a commercial program on a small computer that sits beside an inverter. It is wired to the inverter's serial port and to the battery's BMS. It shows live power flow and history on a local web page, publishes every value to MQTT so Home Assistant can use it, lets the owner change inverter settings from the page or over MQTT, and runs rules that change those settings by time of day or state of charge.
+
+The modules already hold the battery half of that picture, in more detail than a generic BMS link gives. The inverter half needs a second conversation with the inverter, as Modbus master on its monitoring port. This section proposes how far to go.
+
+| SolarAssistant function | Proposal here |
+|---|---|
+| Live battery values | Native. Every module has them. |
+| Live inverter values (solar, grid, load, state, faults) | Read over Modbus by the module wired to the monitoring port, shared on the interpack link, shown on the bank page. |
+| History and charts | Not stored on the module, which has 4 MB of flash and loses power when its pack sleeps. Publish to an MQTT broker on the local network with Home Assistant discovery, and let that system keep history. The page keeps a short in-memory trend. |
+| Energy totals | Read from the inverter's own counters (F000 onward). |
+| Change inverter settings | A fixed list of registers with range limits, at Operate level (10.4, section 11). |
+| Rules by time and state of charge | Start with the rules in Home Assistant, acting through MQTT. Move a rule into the module only if it must keep working when Home Assistant is down. |
+| Remote access through a vendor cloud | None. The modules make no connection outside the local network. |
+
+Only one Modbus master can use a port. If the owner would rather run SolarAssistant itself on the inverter's monitoring port, the modules leave that port alone and publish battery data to the same MQTT broker.
+
+### 10.2 Which port
+
+The plan gives each module one inverter-facing RS485 port, and the inverter needs a BMS conversation (the module answers) and a monitoring conversation (the module asks). These are different protocols and cannot share a pair. [?] Whether the SPH6548P has two separate RS485 ports is unknown. If it has, the proposal is module A on the BMS port and module B's otherwise unused port on the monitoring port (section 4). If it has one, the BMS protocol keeps it and inverter monitoring is dropped or left to another device.
+
+### 10.3 The Modbus monitoring protocol (SRNE table V2.00)
 
 Source: [`docs/MODBUS Monitoring Protocol Register Address Table-V2.00.pdf`](MODBUS%20Monitoring%20Protocol%20Register%20Address%20Table-V2.00.pdf), 15 pages, revision V2.00 of 2024-05-08. The header carries only "Solar Co.,Ltd" with the vendor name removed, so the same table probably ships under other brands. [I] Registers marked invalid in the table (grey) differ per model.
 
-What it is: the inverter's own monitoring and settings interface, with the inverter as the Modbus slave. It does not carry BMS data in, and it does not define the Pylontech or JK frames. The bridge uses it as a Modbus master toward the inverter, never as a way to feed the inverter pack data. Registers 0x112 to 0x11B are read-only (`R`), so they cannot be written. Pack data reaches the inverter only through section 6's BMS protocol.
-
-Bridge uses:
-
-- Read the inverter's DC bus voltage (0x101) for the first-pack gate (section 4).
-- Read back what the inverter received from the BMS (0x112 to 0x11B) to prove the bridge works on the bench.
-- Read inverter state (0x210 MachineState, 0x200 to 0x207 fault codes) for the status page.
-- Optionally read and set battery parameters (below), behind a config switch.
+What it is: the inverter's own monitoring and settings interface, with the inverter as the Modbus slave. It does not carry BMS data in. Registers 0x112 to 0x11B are read-only, so pack data reaches the inverter only through section 9's BMS protocol.
 
 Frame format (Modbus-RTU):
 
 - 9600 baud, 8 data bits, no parity, 1 stop bit. One master, several slaves. The slave address is set in E200 (1 to 254, default 1). Address 0 is broadcast and 0xFF is a universal address that the inverter answers from its real address when connected one to one.
 - Function codes 03 (read registers), 06 (write one register) and 10 hex (write several). At most 32 registers per request; more returns error 0x0A. Anything else is invalid.
-- Frame: address, function, data, CRC16. The CRC is standard Modbus CRC-16 (initial 0xFFFF, polynomial 0xA001) sent low byte first. The PDF gives three C implementations (bitwise, byte table, word table). Use a tested library, not a copy of the C.
+- Frame: address, function, data, CRC16. The CRC is standard Modbus CRC-16 (initial 0xFFFF, polynomial 0xA001) sent low byte first. Use a tested library, not a copy of the PDF's C.
 - Read request data: start address (2 bytes), register count (2 bytes). Response: byte count, then registers high byte first.
 - Error response: function code plus 0x80, then an error code: 01 illegal command, 02 illegal address, 03 illegal value, 04 operation failure, 05 password error, 06 data frame error, 07 read-only parameter, 08 cannot be changed, 09 password protection, 0A length error, 0B permission denied.
 - A 32-bit value spans two registers, low word at the lower address.
+- The inverter can hold a four-digit user password (set in E202, entered through E203; 0x211 PriorityFlag shows whether one has been entered). If one is set, the module needs it, stored with its other secrets.
 
 Units, as a multiplier on the real value: voltage 10, current 10, power 1, temperature 10 (signed), frequency 100, power factor 1000 (signed). Current may be signed or unsigned per register.
 
 Battery set-voltage registers use a 12 V-equivalent scale: divide the real voltage by 4 for a 48 V system, then multiply by 10. The PDF's example: 57.6 V is 14.4, register value 144. So 58.8 V is 147.
 
-Registers that matter here:
+Registers to read:
 
 | Address | Name | Notes |
 |---|---|---|
-| 0x100, 0x101, 0x102, 0x103 | BatSoc, BatVolt, ChargeCurr, DeviceBatTemper | the inverter's own battery measurements. 0x102: above 0 is discharging, below 0 is charging, the opposite of the pack's sign (`CANBUS_PROTOCOL.md`) [C] |
-| 0x112 to 0x11B | BatBmsVolt, BatBmsCurr, BatBmsTemp, BatBmsChgLimitVolt, BatBmsChgLimitCurr, BatBmsDchgLimitCurr, BmsAlarmH/L, BmsProtectH/L | what the BMS sent. Scales 0.1 V, 0.1 A, 0.1 degC. Alarm and protect bit meanings are not defined in the PDF. [?] Sign of 0x113 is not stated; check it on the bench |
+| 0x100, 0x101, 0x102, 0x103 | BatSoc, BatVolt, ChargeCurr, DeviceBatTemper | the inverter's own battery measurements. 0x101 is the DC bus voltage used in section 6. 0x102: above 0 is discharging, below 0 is charging, the opposite of the pack's sign (`CANBUS_PROTOCOL.md`) [C] |
+| 0x109, 0x10A, 0x10E, 0x111 | Pv1ChargePower, PvTotalPower, ChargePower, Pv2ChargePower | solar and charging power, W |
+| 0x112 to 0x11B | BatBmsVolt, BatBmsCurr, BatBmsTemp, BatBmsChgLimitVolt, BatBmsChgLimitCurr, BatBmsDchgLimitCurr, BmsAlarmH/L, BmsProtectH/L | what the BMS sent, read back to prove section 9 works. Scales 0.1 V, 0.1 A, 0.1 degC. Alarm and protect bit meanings are not defined in the PDF. [?] Sign of 0x113 is not stated |
+| 0x200 to 0x207 | fault codes | for the status page |
 | 0x210 | MachineState | 0 power-on delay, 1 standby, 2 initialization, 3 soft start, 4 AC operation, 5 inverter, 6 inverter to AC, 7 AC to inverter, 8 battery activation, 9 manual shutdown, 10 fault |
-| E215 | BmsCommEnable | 0 off, 1 RS485-BMS, 2 CAN-BMS |
-| E21B | Rs485BmsProtocol | range 0 to 30, default 7. [?] The value-to-protocol mapping is not in the PDF. Find it in the inverter manual, or read the register while the front-panel menu changes. Do not assume 7 is Pylontech |
-| E214 | BmsEnStopEnable | stop the inverter on BMS communication fault. The safety design depends on it (5.2) |
-| E004, E003 | BatTypeSet, BatRateVolt | type 13 is "ternary lithium x14"; rated voltage 48. The PDF default for E004 is 6 |
-| E00F, E01D, E01E, E01F, E020 | discharge cutoff SOC, stop-charge SOC, low SOC alarm, SBU switch SOCs | valid under BMS communication |
+| 0x21B, 0x21E, 0x224 | LoadActivePowerA, LineChgCurr, Ibuck1 | load power; battery-side charging current from AC and from solar |
+| F000 onward, F04D to F051 | daily and total energy counters | read-only statistics |
+
+### 10.4 Levels of inverter control
+
+1. **Limits through the BMS protocol** (section 9). Continuous, fast, and the inverter stops if they stop arriving. This is the safety path and is not a settings write.
+2. **Operator settings**, written over Modbus from the page or MQTT, each on the allowlist with its own range limit:
+
+| Address | Name | Values |
+|---|---|---|
+| E204 | OutputPriority | 0 solar, 1 line, 2 battery before line (SBU) |
+| E20F | ChgSourcePriority | 0 solar first, 1 AC first, 2 both, 3 solar only |
+| E20A, E205, E001 | MaxChgCurr, IbattLineChgLimit, PvChgCurrSet | total, AC and solar charge current, 0.1 A |
 | E021 | BatDischgMaxCurSet | maximum battery discharge current |
-| E005 to E00E | charge and discharge voltage thresholds | 12 V-equivalent scale; the pack's own limits are in `CANBUS_PROTOCOL.md` section 6.3 |
-| E200 | Rs485AddSet | slave address |
-| F04D to F051 | battery charge and discharge kWh, today and total | read-only statistics |
+| E00F, E01D, E01E, E01F, E020 | discharge cutoff SOC, stop-charge SOC, low SOC alarm, SBU switch SOCs | valid under BMS communication |
+| E026 to E04D | timed charge and discharge windows, with their own SOC and voltage stops | hours times 256 plus minutes |
+| E21D | MaxLinePower | peak clipping power of the grid; 50 means 500 W |
 
-Peak shaving may be native. E21D MaxLinePower is peak clipping power of the grid, with 50 meaning 500 W. E42A BattForGridPowerEn, E42C ZeroExportPower and the timed charge and discharge registers (E026 to E04D, with their own SOC and voltage stops) are also present. [I] [?] Whether the SPH6548P supports any of them is unknown; verify before designing around them.
+3. **Commissioning settings**, written once and then checked at every start: E004 battery type, E003 rated voltage, E214, E215, E21B (section 9), and the voltage thresholds E005 to E00E against the pack's own limits (`CANBUS_PROTOCOL.md` section 6.3).
 
-Write policy. Any write from the bridge goes through a fixed allowlist of register addresses, as the pack-side bridge does for CAN frames. The allowlist must exclude, at least: the control area (0xDF00 power on/off, 0xDF01 reset, 0xDF02 restore factory setting, 0xDF06 firmware upgrade command), the debug and factory areas (0xDF20 onward, 0xE100 to 0xE145), the online-upgrade entry at 0x0438 to 0x0439, and the grid-connection area (0xE400 onward), since a wrong value there can disconnect or damage the installation. The default is read-only.
+[?] Whether the SPH6548P implements the timed windows, peak clipping, E42A BattForGridPowerEn or E42C ZeroExportPower is unknown; verify each before designing around it.
 
-## 7. Web and BLE
+### 10.5 Write policy
 
-The local web page already shows live per-pack signals with confidence tags, raw frames, session logs, replay, and the pack controls. Remaining:
+- The default is read-only. Writing is a config switch, and every write goes through a fixed allowlist of register addresses with a range per register, as the CAN1 side does for frames.
+- The allowlist excludes, at least: the control area (0xDF00 power on/off, 0xDF01 reset, 0xDF02 restore factory setting, 0xDF06 firmware upgrade command), the debug and factory areas (0xDF20 onward, 0xE100 to 0xE145), the online-upgrade entry at 0x0438 to 0x0439, the password registers E202 and E203 except to enter the stored password, and the grid-connection area (0xE400 onward), since a wrong value there can disconnect or damage the installation.
+- Settings registers are probably kept in the inverter's non-volatile memory, which wears with each write [I]. Write only when the value changes, read back after writing, and cap writes per register per day. A rule that would change a setting every few seconds belongs in level 1, not here.
+- Every write is logged with the old value, the new value and who asked.
 
-- Bank aggregate, gate status per pack, and comms health for the inverter link and each CAN channel.
-- Config: pack count, per-pack capacity, `dv_close`, margin, stale timeout, output protocol and mode, Wi-Fi. Wi-Fi STA with AP fallback and an mDNS name.
-- Preview of the exact frame sent to the inverter.
-- BLE: GATT status and config. JK app compatibility is a stretch goal, only if the JK BLE protocol is documented.
-- Today the page is loopback-only with no login, reached by an SSH tunnel. Any network exposure needs authentication first.
+## 11. Security
 
-## 8. Test plan
+A module can open contactors under load, skip the voltage check, change inverter behaviour and, if section 12 is built, rewrite a pack's protection settings. It sits on a home Wi-Fi network with whatever else is on that network. This section states the threats, a proposal, and the choices left to the owner.
 
-1. Unit tests for aggregation, safety, and the voltage gate (stale, fault, mismatch, missing pack, unequal capacity, gate pass and fail).
-2. Loopback: emulator output decoded by an independent script that follows the protocol document. Test the Modbus master against a fake slave that checks CRC and the error codes in 6.1.
-3. Bench: bridge against the real inverter, no battery connected, with injected pack values. Confirm inverter registers 0x112 to 0x11B show the bridge values and limit changes are obeyed. Confirm the inverter stops when the bridge goes silent.
-4. Real packs: first the checks in "Verify on the Pi" in the bridge README, then one pack at a time with fusing in place.
+### 11.1 What an intruder could do, worst first
 
-## 9. Phases
+1. Rewrite pack configuration so its protections no longer fit the cells (section 12).
+2. Load altered firmware, which removes every software rule in this document.
+3. Use the manual override to close two mismatched packs together.
+4. Change inverter settings: charge current, voltage thresholds, grid behaviour.
+5. Stop packs, which drops the inverter's loads.
+6. Read data: state of charge, usage patterns, the Wi-Fi password stored in the chip.
 
-1. Pack protocol from firmware: done. Verification on a live pack: pending.
-2. Pack-side service, decoder, local web page: built, not yet run against a live pack.
-3. Bank layer: aggregation, safety, gate, Pylontech RS485, bank status page.
-4. Bench against the inverter.
-5. Real packs on the bridge, one at a time.
-6. Pylontech CAN, BLE, JK RS485, enclosure.
+The pack's own BMS still enforces its cell limits against 3, 4 and 5. Against 1 and 2 nothing stands behind the module, so those get the strongest gates.
 
-## 10. Open questions for the owner
+### 11.2 Proposed access levels
 
-- Gate default for packs outside tolerance (section 4), and the `dv_close` value after measurement.
-- Usable capacity per pack for SOC weighting. The nameplate says 67.5 Ah, the firmware tables say 73 Ah or more, and the Club Car diagnostic screen says 54 Ah (`CANBUS_PROTOCOL.md` appendix C).
-- How many packs, and so how many CAN11 channels (section 2).
-- Which structure for one client versus the emulator and the gate (section 5).
-- How the wake line is driven for each pack. The bridge drives no GPIO today, so a relay or optocoupler per pack needs its own safety review.
-- Does the inverter's peak clipping (E21D) work on the SPH6548P?
-- Are the inverter's BMS port and Modbus monitoring port the same RS485 port or two (section 3)? What does E21B = 7 select?
+| Level | Allows | Needs |
+|---|---|---|
+| View | all live data, logs | nothing on the local network, or a login (owner's choice) |
+| Operate | Start, Stop, declare a pack switched off, inverter operator settings, network and MQTT settings, `dv_close` and other tuning | login |
+| Override | manual override of the voltage check, pack maintenance commands | login, on that pack's own module, plus the presence button pressed within the last minute; maintenance also needs the maintenance switch on |
+| Firmware | install a new firmware image | login, the presence button, and an image signed with the owner's key |
+
+The rule behind the table: an action that can reduce safety never happens without a person standing at that pack. It cannot arrive over the interpack link, over MQTT, or from another module's page.
+
+### 11.3 Proposed measures
+
+- No default password. The first setup page makes the owner set one. It is stored as a salted, slow hash. Repeated wrong attempts are delayed.
+- Sessions use a random token; every request that changes anything carries a second token so another web page open in the same browser cannot issue it. No cross-origin access.
+- Setup access point. WLED's open access point lets anyone in radio range configure a fresh device. Proposal: the access point starts only on a device with no stored network or after the presence button is held at power-on, uses a per-device password printed on the module, and shuts down after ten minutes.
+- No outbound connections beyond what is configured: the MQTT broker and a time server, both on the local network. No vendor cloud, no update check.
+- MQTT is publish-only by default. Accepting commands is a separate switch, covers Operate actions only, and uses the broker's own username and password.
+- Firmware images are signed and the running firmware verifies the signature before accepting an update over the network. USB flashing stays possible for anyone holding the module, who could equally flip the pack's switches.
+- The USB console prints logs and accepts no commands.
+- Pack side: the CAN1 allowlist (`CANbus-details.md` section 6). The password-free bootloader entry `0x614` stays refused; reflashing a BMS is bench work with a programmer.
+- Every Operate, Override and Firmware action is written to a log in flash with the time and the session.
+
+### 11.4 Choices for the owner
+
+- **Is View open?** Open is convenient for a wall display. Closed keeps usage patterns from other devices on the network.
+- **Plain HTTP or HTTPS?** On plain HTTP the password and session cross the Wi-Fi network readable by any device that can capture its traffic. HTTPS on a device with no public name means a self-signed certificate and a browser warning on first visit. Proposal: HTTPS, with the certificate fingerprint shown on the USB console.
+- **Secure boot and flash encryption?** The ESP32-C6 can refuse unsigned firmware at boot and encrypt its flash, which protects the stored Wi-Fi password and login hash from someone who takes the module. Both are burned into the chip permanently and make development slower. Proposal: develop without them, decide before the modules go into service.
+- **Where do the modules sit on the network?** A separate network segment for them and the broker limits who can reach them at all, and costs nothing in the modules.
+- **Is the presence button enough for Override, or should the override be a physical switch too?**
+
+## 12. Pack configuration writes
+
+The CAN2 maintenance channel is the only way to read a pack's event log, clear a latched permanent fault, or change stored settings. v0.4 made it physically impossible. This design can allow it, and the question is open: the owner decides how much, command by command.
+
+### 12.1 What the channel does
+
+Full list: `CANBUS_PROTOCOL.md` section 7. Any frame on `0x0CFF00F3`, even an unknown command, puts the pack in service mode and opens its contactors until command `0x00`.
+
+| Group | Commands | Why someone would want it | What can go wrong |
+|---|---|---|---|
+| Read | `0xC9` log index, `0xCB` dump log record | see why a pack faulted | nothing stored changes |
+| Until next reset | `0xC3` balance start, stop and floor | tune balancing for second-life cells | lost at reset; a bad floor bleeds cells low |
+| Stored, bounded by the pack | `0xC4` cell charge-voltage limit (pack clamps to 3000 to 4245 mV), `0xC5` precharge threshold, `0xCF` clear the permanent-fault word | charge to a lower voltage for longer cell life; recover a pack that latched a fault | a higher limit shortens life; clearing a fault hides its cause |
+| Stored, no safe bound | `0xEC` current-sensor gain (no range check; zero causes a divide fault), `0xD3` protection variant (every threshold changes at once), `0xC6` stored identity, `0xC7` erase the event log | calibrate current against a clamp meter; correct a pack set to the wrong variant | wrong gain corrupts current readings and the protections that use them; a wrong variant lets the pack run outside its cells' limits; an erased log cannot be recovered |
+| Power | `0xDC`, `0xDE` | none here | switches off the 12 V output that powers the module |
+
+### 12.2 The three positions
+
+- **A. No transmit path.** Leave the CAN2 transmit line unconnected, as v0.4 did. Nothing can ever be written; the event log stays unreadable; a latched fault means bench work with the Raspberry Pi tool.
+- **B. Hardware switch plus firmware rules.** The proposal, below.
+- **C. Firmware rules only.** Transmit line always connected, protection by login alone. Not proposed: a firmware fault or a stolen password then reaches the pack's stored settings.
+
+### 12.3 Proposal B
+
+Gates, all required:
+
+1. The maintenance switch. It sits in series with the CAN2 transmit line, and the transceiver's input is pulled to its idle level on the transceiver side. With the switch off there is no electrical path from the microcontroller to the bus. A second pole or a sense wire tells the firmware the switch position.
+2. Override-level access on that pack's own module (section 11.2).
+3. The pack is in Idle, its contactors are open and its current reads zero on CAN1.
+4. The command is on the allowed list and its value is inside the module's own range for it.
+
+Behaviour:
+
+- Outside maintenance mode the CAN2 controller is in listen-only mode whatever the switch says.
+- Before any stored value is changed, the module records the pack's current configuration frames (`0x0CFF3EF3`, `0x18FF31F3`) in its log. After the write it waits for the pack to broadcast the new value and shows old and new side by side.
+- Leaving maintenance mode always sends `0x00`, then returns the controller to listen-only.
+- Run is refused while the switch is on, and the page says so. Normal operation therefore always has the transmit line physically open.
+- At least 50 ms between commands [C].
+
+Per-command proposal, each one the owner's call:
+
+| Command | Proposal |
+|---|---|
+| `0xC9`, `0xCB` read log | allow |
+| `0xC3` balance parameters | allow, inside ranges set in config |
+| `0xC4` charge-voltage limit | allow, inside a window narrower than the pack's own clamp, set in config |
+| `0xCF` clear permanent fault | allow, with the fault word shown and a typed confirmation |
+| `0xC5` precharge threshold | owner decides; no present use |
+| `0xEC` current gain | allow within a few percent of 10000; zero refused |
+| `0xD3` variant | owner decides. If allowed: a build option that is off by default, with the full old and new threshold tables shown |
+| `0xC6` identity, `0xC7` erase log | owner decides; no present use |
+| `0xDC`, `0xDE` | refuse |
+
+Whatever is chosen, build the read commands first. They need the same gates and prove the path before anything can be changed.
+
+## 13. Web page
+
+Served by every module over Wi-Fi.
+
+- Bank (primary): voltage, current, SOC, the limits reported to the inverter, alarms; inverter state and power flow when the monitoring link is fitted.
+- Per pack: voltage, current, SOC, contactor state, faults, the connect decision and its reason, the bus state as this module sees it, CAN1 data age.
+- Cell view: 14 cell-group voltages per pack as bars with the highest and lowest marked, spread in mV, 14 temperatures, and the age of that pack's CAN2 data.
+- Link health: CAN1, CAN2, the interpack link per peer, the inverter links, with the last frame sent to the inverter.
+- Controls by access level (section 11.2): Start and Stop per pack, declare a pack switched off, inverter settings, config (link address, pack count, per-pack capacity, `dv_close`, margin, stale limit, network, MQTT), and on the pack's own module the override and maintenance pages.
+- Network setup follows the WLED pattern with the changes in 11.3. With no network stored, the module runs its own access point and serves a setup page. Once a network is stored it joins that network and the access point stays off. Advertise a local name per module.
+
+## 14. Test plan
+
+1. Host unit tests for `decode`, `bank`, `safety`, and the `link`, `pylon` and `modbus` framing. Decoder test vectors are generated from the Python reference (`vanguard.decoder`, `vanguard.simulator`) and checked in, so both implementations are held to the same answers.
+2. Loopback: Pylontech output decoded by an independent script that follows the protocol document. Modbus master against a fake slave that checks CRC and the error codes in 10.3. Two modules on a bench talking over the interpack link with simulated packs, including a cut wire and a module reset in every bus state.
+3. Bench with one real pack, its power terminals disconnected from the bus. Check the keep-alive timing, Idle after reset, contactor closing in Run and opening when `0x105` stops, complete cell sets on CAN2, and that the CAN2 transmit line is dead with the maintenance switch off. Measure output-side voltage with the pack open and a supply on its terminals (section 6).
+4. Ground measurements from 3.3, on both packs, before any RS485 wire joins two modules.
+5. Bench against the real inverter, no battery connected, with pack values injected through a firmware test mode. Confirm inverter registers 0x112 to 0x11B show the primary's values and limit changes are obeyed. Confirm the inverter stops when the primary goes silent.
+6. One real pack on the inverter, fused. Then two, each fused, with `dv_close` set from measurement. Switch each pack off in turn under light load and confirm the other carries on.
+7. Security checks: every control refused without its level; the override and maintenance pages refused from another module and without the presence button; an unsigned firmware image refused.
+
+## 15. Phases
+
+1. Pack protocol from firmware: done. CAN at 500 kbit/s confirmed on a live pack; the remaining checks are in `CANBUS_PROTOCOL.md` section 10.
+2. Python decoder and simulator: built. They supply the test vectors.
+3. Build one module. `can1`, `can2`, `decode`, Wi-Fi setup, login, and a read-only page showing one pack and all its cells.
+4. Control task and the single-pack connect path. Bench with one pack.
+5. Second module, interpack link, the full connect check, aggregation, safety. Bench with two packs.
+6. Pylontech RS485 and the bench against the inverter. Real packs, one then two.
+7. Modbus monitoring link and MQTT. Inverter settings writes after that.
+8. Maintenance mode, read commands first, if the owner chooses position B in section 12.
+9. Charge-mode switching for balancing.
+
+## 16. Decisions for the owner
+
+Hardware and pack:
+
+1. Which connector pin is the enable input, and its active level (`CANbus-details.md` section 3).
+2. Is each pack's signal ground tied to its negative terminal, and on which side of the shunt (3.3).
+3. Does output-side voltage read the bus with the pack open (section 6).
+4. Which pack closes first when both are eligible (section 6), and the `dv_close` value after measurement.
+5. Usable capacity per pack for SOC weighting. The nameplate says 67.5 Ah, the firmware tables say 73 Ah or more, and the Club Car diagnostic screen says 54 Ah (`CANBUS_PROTOCOL.md` appendix C).
+
+Inverter:
+
+6. Are the inverter's BMS port and Modbus monitoring port the same RS485 port or two (10.2). What does E21B = 7 select (section 9).
+7. Use of the follower's second RS485 port: unused, monitoring, or standby for the BMS port (section 4).
+8. Inverter monitoring by the modules, or by SolarAssistant on that port with the modules publishing battery data only (10.1).
+9. Where rules by time and state of charge live: Home Assistant through MQTT, or the module (10.1).
+10. Which inverter settings go on the write allowlist (10.4), and whether peak clipping (E21D) works on the SPH6548P.
+
+Security and configuration:
+
+11. The five choices in 11.4: open View, HTTPS, secure boot and flash encryption, network placement, and whether override needs a physical switch.
+12. Pack configuration writes: position A, B or C (12.2), and under B the per-command table (12.3).
