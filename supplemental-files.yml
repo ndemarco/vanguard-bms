@@ -1,0 +1,13 @@
+sources:
+  vanguard-bms:
+    kind: drive
+    space: Demar Repo Supplements
+    folder: vanguard-bms
+folders:
+  - source: vanguard-bms
+    path: .
+    note: >-
+      Private and vendor files for the Vanguard battery project, never committed.
+      Top level: the pack's BMS firmware image (manufacturer property).
+      Anenji inverter/: the installed inverter's manual and its unit details
+      (model, serial number). New inverter documents go there.
