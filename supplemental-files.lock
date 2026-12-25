@@ -1,0 +1,7 @@
+# Written by `supplemental-files lock`; never edit by hand.
+# Checksums are the SHA1 Drive reports for each file.
+algorithm: sha1
+files:
+  drive/Anenji inverter/3-6kw-6-5kw-Uesr-Manual.pdf: {sha1: 730c4c81014fc2e526a42ff0be807488cd609089, size: 8918919}
+  drive/Anenji inverter/Model and serial data.md: {sha1: 16fb34dfe92109f19e32ea26d307d37d20bf7855, size: 56}
+  drive/DSPIC33EP128GS806.hex: {sha1: 8a1f0732ebd2095fb70195141f5c0e2a323aa7ef, size: 496190}
