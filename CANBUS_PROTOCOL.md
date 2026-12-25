@@ -2,7 +2,7 @@
 
 Status: derived by disassembling the full flash image `DSPIC33EP128GS806.hex` read from a recovered
 Vanguard lithium pack (Club Car Tempo golf car, NMC, 14 series cells, about 51.6 V nominal).
-The image itself is not in this repository. Nothing here has been checked against a live pack. Every claim carries a confidence tag:
+The image itself is not in this repository. Only the 500 kbit/s bus speed has been checked against a live pack (section 1). Every claim carries a confidence tag:
 
 | Tag | Meaning |
 |---|---|
@@ -34,10 +34,9 @@ Cross-checks against the firmware:
 
 ## 1. Read this first
 
-1. The BMS has **two CAN buses**, both configured at **500 kbit/s** [C for the register values]. The
-   bit rate assumes a 16 MHz crystal. The owner reports the crystal is marked "ECS 16" (ECS is a crystal maker),
-   which reads as 16 MHz, though the full part number was not captured [I]. The bootloader and application PLL
-   settings both give exactly 500 kbit/s with 16 MHz, which supports it.
+1. The BMS has **two CAN buses**, both at **500 kbit/s**, confirmed on a live pack: the bridge (`bridge/`,
+   bitrate 500000) exchanges frames with it. The CAN bit clock and the 1 ms Timer1 tick come from the same
+   oscillator, so a working 500 kbit/s bus also confirms the tick and every period and time-out derived from it.
    * **CAN1**: 11-bit IDs, **big-endian** payloads. Carries the vehicle/charger keep-alive (`0x105`),
      a sleep command (`0x515`), pack telemetry (`0x111`...`0x51D`) and a CANopen-style service channel
      (`0x614` request, `0x594` reply).
@@ -130,7 +129,7 @@ Never interpret `0x0CF094F3` bytes 0-3: a firmware defect leaves stale bytes the
 
 All CAN1 frames are DLC 8 except the `0x594` reply. Multi-byte values are big-endian. The firmware does not check
 the received DLC, so always send 8 bytes. Scheduler granularity is 2 ms, so real periods are the nominal ones plus
-a few ms. The tick assumes the 16 MHz crystal [I].
+a few ms. The tick is confirmed by the working 500 kbit/s bus (section 1).
 
 ### 4.1 Frames the pack receives
 
@@ -259,7 +258,7 @@ Example: read vendor ID: send `0x614` data `40 18 10 01 00 00 00 00`; reply `0x5
 ## 5. CAN2 (29-bit J1939-style IDs, source address 0xF3, little-endian)
 
 ID layout: priority (bits 28-26), PF/PS = PGN, SA = `0xF3`. `0x0Cxxxxxx` = priority 3, `0x18xxxxxx` = priority 6.
-All frames are DLC 8, sent unsolicited, no multiplexing and no request handling. Periods assume the 16 MHz crystal.
+All frames are DLC 8, sent unsolicited, no multiplexing and no request handling.
 Temperature byte = degC + 40. Cell voltage in mV. Current = (raw16 - 32000) x 0.05 A, positive = charge [I].
 
 ### 5.1 Summary
@@ -568,23 +567,22 @@ No CAN command reads or overrides RB11..RB14. Polarity of the connector inputs i
 * Do not change balancing parameters, limits or variants unless the values are checked against the cell datasheet. This is a lithium pack: protections must stay armed.
 
 ## 10. Open questions and suggested bench tests
-1. **Crystal and bit rate.** The crystal is marked "ECS 16", probably 16 MHz. Confirm the full part number and measure 500 kbit/s with a scope or CAN analyzer on CAN1/CAN2. All periods and time-outs in this document assume it.
-2. **Which CAN is which.** Continuity from the vehicle "CAN main" pins to the board; confirm CAN1 is the vehicle bus.
-3. **Enable inputs.** Measure the active level of the board's `den`, `cen`, `estp`, `en12v` pins and map them to RB11..RB14 (section 8).
+1. **Which CAN is which.** Continuity from the vehicle "CAN main" pins to the board; confirm CAN1 is the vehicle bus.
+2. **Enable inputs.** Measure the active level of the board's `den`, `cen`, `estp`, `en12v` pins and map them to RB11..RB14 (section 8).
    Check continuity from vehicle pins C, K, S, T, F, G, H, D to the 15-pin connector, then measure C, S, T with the key off and on, and watch CAN1 `0x113` B2 bits 0-1 and CAN2 `0x0CF096F3` B6 when K is asserted.
    Meter F, G, H while toggling `0x105` D0 bits 2, 4, 6 one at a time to learn which bit powers which output.
    Assert C, then T/S, then K one at a time and see which of `0x113` B2 bits 0-1 changes (key switch versus charger input).
-4. **Contactor identity.** Which of driver A and driver B is the connector's Prelay and which is srelay, and what path the precharge output switches (probably across contactor A).
-5. **Current sign and unit.** Compare `0x111` B0-B2 and CAN2 current against a clamp meter with a known load; confirm positive = charge and 1 mA/count.
-6. **Limit direction.** Confirm `0x111` B3-B4 is the discharge limit and B5-B6 the charge limit (change SOC or temperature and watch which moves).
-7. **Voltage ADC scale.** The two high-voltage ADC channels (CAN2 `0x0CFF32F3` B2-B5, CAN1 `0x112` B2-B3, B6-B7) use a constant that has no writer in the image; compare with a meter.
-8. **Pin function of aux outputs** (`fatout`, `alout`, `fuout`) and what `0x105` D0 bits 2, 4, 6 do on the board.
-9. **Pack variant.** The variant index comes from the external memory (byte offset `0xAC`), not a pin. Read it back from `0x113` B3 / `0x0CFF3EF3` B0.
-10. **Counter units, SOH and capacity-learning fields** and the meaning of constants (`0x18FF30F3`, `0x51D` B6-B7, `0x513` B5).
-11. **Event-log record layout** (256-byte records dumped with command `0xCB`): not mapped; decode `FUN_rom_006efc` if the stored cell and temperature snapshot is needed.
-12. **Real transmit periods** were not measured on hardware.
-13. **Capacity mismatch.** The diagnostic screen shows "Battery Ratings 54 Ah"; no variant table holds 54 Ah (73, 75, 98, 134, 72, 76). Read `0x513` B0 and CAN2 `0x0CFF3EF3` B0 and B6-B7 from the pack.
-14. **Isolation resistance.** The diagnostic screen shows 10000 kOhm; no source for it was found in the firmware.
+3. **Contactor identity.** Which of driver A and driver B is the connector's Prelay and which is srelay, and what path the precharge output switches (probably across contactor A).
+4. **Current sign and unit.** Compare `0x111` B0-B2 and CAN2 current against a clamp meter with a known load; confirm positive = charge and 1 mA/count.
+5. **Limit direction.** Confirm `0x111` B3-B4 is the discharge limit and B5-B6 the charge limit (change SOC or temperature and watch which moves).
+6. **Voltage ADC scale.** The two high-voltage ADC channels (CAN2 `0x0CFF32F3` B2-B5, CAN1 `0x112` B2-B3, B6-B7) use a constant that has no writer in the image; compare with a meter.
+7. **Pin function of aux outputs** (`fatout`, `alout`, `fuout`) and what `0x105` D0 bits 2, 4, 6 do on the board.
+8. **Pack variant.** The variant index comes from the external memory (byte offset `0xAC`), not a pin. Read it back from `0x113` B3 / `0x0CFF3EF3` B0.
+9. **Counter units, SOH and capacity-learning fields** and the meaning of constants (`0x18FF30F3`, `0x51D` B6-B7, `0x513` B5).
+10. **Event-log record layout** (256-byte records dumped with command `0xCB`): not mapped; decode `FUN_rom_006efc` if the stored cell and temperature snapshot is needed.
+11. **Real transmit periods** were not measured on hardware.
+12. **Capacity mismatch.** The diagnostic screen shows "Battery Ratings 54 Ah"; no variant table holds 54 Ah (73, 75, 98, 134, 72, 76). Read `0x513` B0 and CAN2 `0x0CFF3EF3` B0 and B6-B7 from the pack.
+13. **Isolation resistance.** The diagnostic screen shows 10000 kOhm; no source for it was found in the firmware.
 
 ## Appendix A. Variant tables (selected by variant index 0..5; PSV addresses `0xB0B4`, `0xB1F0`, `0xB32C`, `0xB468`, `0xB5A4`, `0xB6E0`)
 | Variant | Cell OV trip (mV) | Cell UV trip (mV) | Deep-discharge cut (mV) | Over-temp (degC) | Capacity (0.01 Ah) | `0x113` B3 model code |
